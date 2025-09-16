@@ -13,15 +13,24 @@
   outputs = inputs:
     with inputs;
     flake-utils.lib.eachDefaultSystem (system: {
-      devShells.default = let
+      devShells = let
         overlays = [ (import inputs.rustOverlay) ];
         pkgs = import inputs.nixpkgs { inherit overlays system; };
-      in pkgs.mkShell {
-        packages = with pkgs; [
-          rust-bin.stable.latest.complete
-          just
-          hyperfine
-        ];
+      in {
+        default = pkgs.mkShell {
+          packages = with pkgs; [
+            rust-bin.stable.latest.complete
+            just
+            hyperfine
+          ];
+        };
+        nightly = pkgs.mkShell {
+          packages = with pkgs; [
+            rust-bin.nightly.latest.complete
+            just
+            hyperfine
+          ];
+        };
       };
     });
 }

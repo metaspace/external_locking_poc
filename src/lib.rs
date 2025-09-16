@@ -1,9 +1,15 @@
 pub mod example {
+    use std::pin::Pin;
+
     use crate::ds::*;
     use crate::lock::{Lock, LockedBy};
+    use pinned_init::{pin_data, stack_pin_init};
 
-    struct MultiDs {
+    #[pin_data]
+    pub struct MultiDs {
+        #[pin]
         ds1: DataStructure<ExternalLock>,
+        #[pin]
         ds2: DataStructure<ExternalLock>,
     }
 
@@ -29,9 +35,45 @@ pub mod example {
         guard2.some_mut_fn(5);
         guard.some_mut_fn(5);
     }
+
+    #[allow(dead_code)]
+    pub fn bar() {
+        stack_pin_init!(let ds = Lock::new_external((4,5)) );
+        let _ds: Pin<&mut Lock<MultiDs>> = ds;
+    }
+
+    mod generated {
+        use std::ptr::NonNull;
+
+        use crate::{
+            ds::DataStructure,
+            lock_init::{ExternalLockInit, StageTwoInit},
+        };
+        use pinned_init::pin_init;
+
+        use super::MultiDs;
+
+        struct ExternalLockOwner<O>(NonNull<O>);
+        impl<O> StageTwoInit<MultiDs, (u32, u32)> for ExternalLockOwner<O> {
+            fn init(self, args: (u32, u32)) -> impl pinned_init::PinInit<MultiDs> {
+                pin_init!(MultiDs {
+                    ds1 <- unsafe {DataStructure::init_owner(self.0.as_ptr())}.init(args.0),
+                    ds2 <- unsafe {DataStructure::init_owner(self.0.as_ptr())}.init(args.1),
+                })
+            }
+        }
+
+        impl<O> ExternalLockInit<O, (u32, u32)> for MultiDs {
+            unsafe fn init_owner(owner: *mut O) -> impl StageTwoInit<Self, (u32, u32)> {
+                ExternalLockOwner(NonNull::new_unchecked(owner))
+            }
+        }
+    }
 }
 
 pub mod ds {
+    use pinned_init::pin_data;
+
     // TODO: Pin the lock so it is address stable.
     use crate::lock::{DoUnlocked, Lock};
     use core::{
@@ -53,6 +95,7 @@ pub mod ds {
     impl AccessType for ExternalLock {}
 
     // Some kind of internally synchronized (kernel C) data structure.
+    #[pin_data]
     pub struct DataStructure<A: AccessType> {
         protected: u32,
         lock: crate::lock::Lock<()>,
@@ -98,6 +141,15 @@ pub mod ds {
                 owner: unsafe {
                     NonNull::new_unchecked((owner as *const Lock<U>).cast_mut().cast())
                 },
+                _p: PhantomData,
+            }
+        }
+
+        pub unsafe fn new_with_ptr_owner<U>(owner: NonNull<U>) -> Self {
+            Self {
+                protected: 0,
+                lock: crate::lock::Lock::new(()),
+                owner: owner.cast(),
                 _p: PhantomData,
             }
         }
@@ -167,6 +219,35 @@ pub mod ds {
 
         fn owner(&self) -> NonNull<c_void> {
             self.guard.owner()
+        }
+    }
+
+    mod external_lock_init {
+        use std::{marker::PhantomData, ptr::NonNull};
+
+        use pinned_init::{pin_init, PinInit};
+
+        use crate::lock::Lock;
+        use crate::lock_init::{ExternalLockInit, StageTwoInit};
+
+        use super::{DataStructure, ExternalLock};
+
+        struct StageTwoInitDs<O>(NonNull<O>);
+        impl<O> StageTwoInit<DataStructure<ExternalLock>, u32> for StageTwoInitDs<O> {
+            fn init(self, args: u32) -> impl PinInit<DataStructure<ExternalLock>> {
+                pin_init!(DataStructure {
+                    protected: args,
+                    lock: Lock::new(()),
+                    owner: self.0.cast(),
+                    _p: PhantomData,
+                })
+            }
+        }
+
+        impl<O> ExternalLockInit<O, u32> for DataStructure<ExternalLock> {
+            unsafe fn init_owner(owner: *mut O) -> impl StageTwoInit<Self, u32> {
+                StageTwoInitDs(unsafe { NonNull::new_unchecked(owner) })
+            }
         }
     }
 }
@@ -326,6 +407,7 @@ pub mod ds2 {
 
         struct MultiDs {
             ds1: DataStructure,
+            #[allow(dead_code)]
             ds2: DataStructure,
             value: u32,
         }
@@ -349,17 +431,34 @@ pub mod ds2 {
     }
 }
 
+pub mod lock_init {
+    use pinned_init::PinInit;
+
+    pub trait StageTwoInit<T: ?Sized, A: ?Sized> {
+        fn init(self, args: A) -> impl PinInit<T>;
+    }
+
+    pub trait ExternalLockInit<O, A: ?Sized> {
+        unsafe fn init_owner(owner: *mut O) -> impl StageTwoInit<Self, A>;
+    }
+}
+
 pub mod lock {
     use core::ops::{Deref, DerefMut};
     use std::{
         cell::UnsafeCell,
         ffi::c_void,
         marker::PhantomData,
-        ptr::NonNull,
+        ptr::{self, NonNull},
         sync::atomic::{AtomicBool, Ordering},
     };
 
-    use crate::guard::ScopeGuard;
+    use pinned_init::{pin_init_from_closure, PinInit};
+
+    use crate::{
+        guard::ScopeGuard,
+        lock_init::{ExternalLockInit, StageTwoInit},
+    };
 
     pub struct Lock<T> {
         state: AtomicBool,
@@ -487,6 +586,20 @@ pub mod lock {
             unsafe { this.as_mut() }
                 .state
                 .store(false, Ordering::Release);
+        }
+
+        pub fn new_external<A>(args: A) -> impl PinInit<Self>
+        where
+            T: ExternalLockInit<Self, A>,
+        {
+            unsafe {
+                pin_init_from_closure(|slot: *mut Self| {
+                    ptr::write(&raw mut (*slot).state, AtomicBool::new(false));
+                    T::init_owner(slot)
+                        .init(args)
+                        .__pinned_init(UnsafeCell::raw_get(&raw const (*slot).protected))
+                })
+            }
         }
     }
 
